@@ -9,10 +9,8 @@ import gspread
 import requests
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload
 
 SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
-DRIVE_FOLDER_ID = os.environ["DRIVE_FOLDER_ID"]
 PIXABAY_API_KEY = os.environ["PIXABAY_API_KEY"]
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
@@ -20,7 +18,7 @@ VOICE = os.environ.get("TTS_VOICE", "en-IN-PrabhatNeural")  # Use "hi-IN-MadhurN
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/drive.readonly",
 ]
 
 
@@ -45,11 +43,20 @@ def send_telegram(text: str):
     )
 
 
-def upload_to_drive(drive, local_path: str, filename: str, mime_type: str) -> str:
-    meta = {"name": filename, "parents": [DRIVE_FOLDER_ID]}
-    media = MediaFileUpload(local_path, mimetype=mime_type, resumable=True)
-    uploaded = drive.files().create(body=meta, media_body=media, fields="id,webViewLink").execute()
-    return uploaded["webViewLink"]
+def send_telegram_file(file_path: str, caption: str, kind: str = "video") -> str:
+    endpoint = "sendVideo" if kind == "video" else "sendAudio"
+    field = "video" if kind == "video" else "audio"
+    with open(file_path, "rb") as f:
+        res = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{endpoint}",
+            data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption},
+            files={field: f},
+            timeout=120,
+        )
+    data = res.json()
+    if not data.get("ok"):
+        raise RuntimeError(f"Telegram {endpoint} failed: {data}")
+    return f"tg_msg:{data['result']['message_id']}"
 
 
 def fetch_pixabay_clip(query: str, out_path: str) -> bool:
@@ -162,11 +169,11 @@ def process_queued_rows():
                 raise ValueError("Script JSON has no scenes.")
 
             with tempfile.TemporaryDirectory() as tmpdir:
-                # 1. Generate and upload full voiceover sample
+                # 1. Generate and send full voiceover sample to Telegram
                 full_mp3 = os.path.join(tmpdir, f"{idea_id}_voiceover.mp3")
                 asyncio.run(generate_tts(script.get("voiceover_full", ""), full_mp3))
-                vo_link = upload_to_drive(drive, full_mp3, f"{idea_id}_voiceover.mp3", "audio/mpeg")
-                sheet.update_cell(sheet_row_num, col["Voiceover_Sample_Drive_URL"], vo_link)
+                vo_ref = send_telegram_file(full_mp3, f"Voiceover sample for {idea_id}", kind="audio")
+                sheet.update_cell(sheet_row_num, col["Voiceover_Sample_Drive_URL"], vo_ref)
 
                 # 2. Build each scene clip with Pixabay B-roll + TTS + burned caption
                 scene_clips = []
@@ -186,21 +193,17 @@ def process_queued_rows():
                     render_scene_clip(s_raw, s_mp3, s.get("on_screen_text", ""), s_out)
                     scene_clips.append(s_out)
 
-                # 3. Concatenate into final 9:16 Short and upload
+                # 3. Concatenate into final 9:16 Short and send to Telegram
                 final_mp4 = os.path.join(tmpdir, f"{idea_id}_short.mp4")
                 concat_clips(scene_clips, final_mp4, tmpdir)
-                short_link = upload_to_drive(drive, final_mp4, f"{idea_id}_short.mp4", "video/mp4")
-
-                sheet.update_cell(sheet_row_num, col["Final_Short_Drive_URL"], short_link)
-                sheet.update_cell(sheet_row_num, col["Render_Status"], "Done")
-
-                send_telegram(
-                    f"Short Rendered for {idea_id}!\n\n"
-                    f"Title: {script.get('title', idea_id)}\n"
-                    f"Voiceover Sample: {vo_link}\n"
-                    f"Final 9:16 Video: {short_link}\n\n"
-                    f"Review and change Upload_Approval to Approved in 04_Scripts_Production when ready."
+                short_ref = send_telegram_file(
+                    final_mp4,
+                    f"Short Rendered for {idea_id}!\nTitle: {script.get('title', idea_id)}\nReview and set Upload_Approval to Approved when ready.",
+                    kind="video",
                 )
+
+                sheet.update_cell(sheet_row_num, col["Final_Short_Drive_URL"], short_ref)
+                sheet.update_cell(sheet_row_num, col["Render_Status"], "Done")
 
         except Exception as e:
             sheet.update_cell(sheet_row_num, col["Render_Status"], "Failed")
