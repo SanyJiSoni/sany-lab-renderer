@@ -12,8 +12,6 @@ from google.oauth2.credentials import Credentials as OAuthCredentials
 from google.oauth2.service_account import Credentials as SACredentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
-from google.oauth2.credentials import Credentials as OAuthCredentials
-from googleapiclient.http import MediaFileUpload
 
 SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
 PIXABAY_API_KEY = os.environ["PIXABAY_API_KEY"]
@@ -81,6 +79,7 @@ def send_telegram_file(file_path: str, caption: str, kind: str = "video", idea_i
     endpoint = "sendVideo" if kind == "video" else "sendAudio"
     field = "video" if kind == "video" else "audio"
     data_payload = {"chat_id": TELEGRAM_CHAT_ID, "caption": caption}
+
     if kind == "video" and idea_id:
         data_payload["reply_markup"] = json.dumps({
             "inline_keyboard": [
@@ -90,6 +89,7 @@ def send_telegram_file(file_path: str, caption: str, kind: str = "video", idea_i
                 ]
             ]
         })
+
     with open(file_path, "rb") as f:
         res = requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{endpoint}",
@@ -101,98 +101,6 @@ def send_telegram_file(file_path: str, caption: str, kind: str = "video", idea_i
     if not data.get("ok"):
         raise RuntimeError(f"Telegram {endpoint} failed: {data}")
     return f"tg_msg:{data['result']['message_id']}"
-
-
-from google.oauth2.credentials import Credentials as OAuthCredentials
-from googleapiclient.http import MediaFileUpload
-
-def get_youtube_client():
-    creds = OAuthCredentials(
-        token=None,
-        refresh_token=os.environ["YT_REFRESH_TOKEN"],
-        token_uri="https://oauth2.googleapis.com/token",
-        client_id=os.environ["YT_CLIENT_ID"],
-        client_secret=os.environ["YT_CLIENT_SECRET"],
-        scopes=["https://www.googleapis.com/auth/youtube.upload"],
-    )
-    return build("youtube", "v3", credentials=creds)
-
-
-def upload_short_to_youtube(video_path: str, script: dict, privacy: str = "public") -> str:
-    youtube = get_youtube_client()
-    raw_title = str(script.get("title", "AI Short")).strip()
-    if "#shorts" not in raw_title.lower():
-        raw_title = f"{raw_title} #Shorts"
-    title = raw_title[:100]
-
-    desc = str(script.get("description", "")).strip()
-    cta = str(script.get("cta", "")).strip()
-    full_description = f"{desc}\n\n{cta}\n\n#Shorts #AI #TechNews"[:5000]
-
-    tags = script.get("tags", ["AI", "Tech Shorts", "Artificial Intelligence", "Shorts"])
-    if not isinstance(tags, list):
-        tags = ["AI", "Tech Shorts", "Shorts"]
-
-    body = {
-        "snippet": {
-            "title": title,
-            "description": full_description,
-            "tags": [str(t)[:30] for t in tags][:15],
-            "categoryId": "28",  # Science & Technology
-        },
-        "status": {
-            "privacyStatus": privacy,  # Use "unlisted" for your first test upload
-            "selfDeclaredMadeForKids": False,
-        },
-    }
-    media = MediaFileUpload(video_path, mimetype="video/mp4", chunksize=-1, resumable=True)
-    req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    resp = None
-    while resp is None:
-        _, resp = req.next_chunk()
-    video_id = resp["id"]
-    return f"https://youtube.com/shorts/{video_id}"
-
-
-def process_approved_uploads():
-    gc, drive = get_google_clients()
-    sheet = gc.open_by_key(SPREADSHEET_ID).worksheet("04_Scripts_Production")
-    rows = sheet.get_all_values()
-    if len(rows) < 2:
-        return
-    headers = rows[0]
-    col = {h.strip(): i + 1 for i, h in enumerate(headers)}
-
-    for r_idx in range(1, len(rows)):
-        row = rows[r_idx]
-        sheet_row_num = r_idx + 1
-        render_status = row[col["Render_Status"] - 1].strip()
-        upload_approval = row[col["Upload_Approval"] - 1].strip()
-        yt_url = row[col["YouTube_Short_URL"] - 1].strip()
-
-        if render_status != "Done" or upload_approval != "Approved" or yt_url:
-            continue
-
-        idea_id = row[col["Idea_ID"] - 1].strip()
-        script_url = row[col["Script_Doc_Drive_URL"] - 1].strip()
-        file_id = extract_drive_file_id(script_url)
-        if not file_id:
-            continue
-
-        try:
-            raw_json = drive.files().get_media(fileId=file_id).execute().decode("utf-8")
-            script = json.loads(raw_json)
-            with tempfile.TemporaryDirectory() as tmpdir:
-                # Re-render quickly from the exact script JSON or pull saved file
-                # (Because GitHub runners are ephemeral, we build a clean copy to upload)
-                final_mp4 = os.path.join(tmpdir, f"{idea_id}_upload.mp4")
-                build_video_from_script(script, idea_id, tmpdir, final_mp4)
-                url = upload_short_to_youtube(final_mp4, script, privacy="unlisted")
-                sheet.update_cell(sheet_row_num, col["YouTube_Short_URL"], url)
-                send_telegram(f"Published {idea_id} to YouTube!\n\n{url}")
-        except Exception as e:
-            send_telegram(f"YouTube upload error for {idea_id}: {e}")
-            raise
 
 
 def run_ffmpeg(cmd: list):
@@ -505,31 +413,4 @@ def build_video_from_script(script: dict, idea_id: str, tmpdir: str, final_mp4: 
                 render_broll_segment(raw_p, half, cut_p)
                 part_clips.append(cut_p)
 
-            v_combined = os.path.join(tmpdir, f"s_{idx}_v.mp4")
-            plist = os.path.join(tmpdir, f"s_{idx}_plist.txt")
-            with open(plist, "w") as f:
-                for cp in part_clips:
-                    f.write(f"file '{cp}'\n")
-            run_ffmpeg([
-                "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", plist,
-                "-c", "copy", v_combined,
-            ])
-        else:
-            raw_p = os.path.join(tmpdir, f"s_{idx}_raw.mp4")
-            v_combined = os.path.join(tmpdir, f"s_{idx}_v.mp4")
-            ok = fetch_pixabay_clip(query, raw_p, used_clip_ids)
-            if not ok:
-                for fq in fallback_queries:
-                    if fetch_pixabay_clip(fq, raw_p, used_clip_ids):
-                        ok = True
-                        break
-            if not ok:
-                raise RuntimeError(f"Could not find sharp Pixabay clip for scene {idx + 1}")
-            render_broll_segment(raw_p, scene_dur, v_combined)
-
-        scene_pairs.append((v_combined, s_mp3, s_ass, scene_dur))
-
-    if not scene_pairs:
-        raise ValueError("No valid scenes rendered.")
-
-    concat_scenes_and_mix(scene_pairs, final_mp4, tmpdir)
+            v_combined = os.path.join(
