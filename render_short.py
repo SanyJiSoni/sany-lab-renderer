@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import tempfile
+import cv2
 import edge_tts
 import gspread
 import requests
@@ -15,12 +16,22 @@ PIXABAY_API_KEY = os.environ["PIXABAY_API_KEY"]
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
-# Voice options:
-# - en-IN-PrabhatNeural (English / light Hinglish)
-# - hi-IN-MadhurNeural  (Heavier Hindi / Hinglish)
 VOICE = os.environ.get("TTS_VOICE", "en-IN-PrabhatNeural")
-TTS_RATE = os.environ.get("TTS_RATE", "+12%")  # Slightly faster for Shorts retention
+TTS_RATE = os.environ.get("TTS_RATE", "+12%")
 BGM_PATH = "bgm.mp3"
+FONT_NAME = "Montserrat"
+
+# Fix TTS pronunciation without changing on-screen caption spelling
+PRONUNCIATION_MAP = {
+    r"\bGrok\b": "Grock",
+    r"\bElon\b": "Ee-lon",
+    r"\bOpenAI\b": "Open A I",
+    r"\bChatGPT\b": "Chat G P T",
+    r"\bAI\b": "A I",
+}
+
+# Avoid generic/cliché stock clips
+BANNED_QUERY_TERMS = ("binary", "matrix", "hologram", "dna", "anatomy", "bokeh", "abstract")
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -65,14 +76,51 @@ def send_telegram_file(file_path: str, caption: str, kind: str = "video") -> str
     return f"tg_msg:{data['result']['message_id']}"
 
 
+def apply_pronunciation(text: str) -> str:
+    out = text
+    for pattern, replacement in PRONUNCIATION_MAP.items():
+        out = re.sub(pattern, replacement, out, flags=re.IGNORECASE)
+    return out
+
+
+def restore_display_spelling(text: str) -> str:
+    # Undo phonetic tweaks so viewers see the real spelling on screen
+    text = re.sub(r"\bGrock\b", "Grok", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bEe-lon\b", "Elon", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bOpen A I\b", "OpenAI", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bChat G P T\b", "ChatGPT", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bA I\b", "AI", text, flags=re.IGNORECASE)
+    return text
+
+
+def is_clip_sharp(video_path: str, min_variance: float = 45.0) -> bool:
+    cap = cv2.VideoCapture(video_path)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    if total > 10:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, total // 3)
+    ok, frame = cap.read()
+    cap.release()
+    if not ok or frame is None:
+        return True
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    variance = cv2.Laplacian(gray, cv2.CV_64F).var()
+    return variance >= min_variance
+
+
+def clean_query(query: str) -> str:
+    words = [w for w in query.lower().split() if w not in BANNED_QUERY_TERMS]
+    cleaned = " ".join(words).strip()
+    return cleaned if cleaned else "modern tech workspace"
+
+
 def fetch_pixabay_clip(query: str, out_path: str, used_ids: set) -> bool:
     r = requests.get(
         "https://pixabay.com/api/videos/",
         params={
             "key": PIXABAY_API_KEY,
-            "q": query,
-            "video_type": "film",       # Excludes cartoon/vector silhouettes
-            "per_page": 10,
+            "q": clean_query(query),
+            "video_type": "film",
+            "per_page": 15,
             "safesearch": "true",
         },
         timeout=20,
@@ -81,7 +129,15 @@ def fetch_pixabay_clip(query: str, out_path: str, used_ids: set) -> bool:
         return False
 
     hits = r.json().get("hits", [])
-    # Prefer unused clips first so no two scenes look identical
+    # Prefer sharper / closer-to-vertical aspect ratios first
+    def hit_score(h):
+        v = h.get("videos", {}).get("large") or h.get("videos", {}).get("medium") or {}
+        w, ht = v.get("width", 1920), v.get("height", 1080)
+        ratio = ht / max(w, 1)
+        return (ratio, h.get("views", 0))
+
+    hits.sort(key=hit_score, reverse=True)
+
     for hit in hits:
         vid_id = hit.get("id")
         if vid_id in used_ids:
@@ -89,19 +145,33 @@ def fetch_pixabay_clip(query: str, out_path: str, used_ids: set) -> bool:
         videos = hit.get("videos", {})
         candidate = videos.get("large") or videos.get("medium") or videos.get("small")
         video_url = candidate.get("url") if isinstance(candidate, dict) else None
-        if video_url:
-            vr = requests.get(video_url, timeout=45)
-            if vr.status_code == 200 and len(vr.content) > 50000:
-                with open(out_path, "wb") as f:
-                    f.write(vr.content)
+        if not video_url:
+            continue
+        vr = requests.get(video_url, timeout=45)
+        if vr.status_code == 200 and len(vr.content) > 60000:
+            with open(out_path, "wb") as f:
+                f.write(vr.content)
+            if is_clip_sharp(out_path):
                 used_ids.add(vid_id)
                 return True
     return False
 
 
-async def generate_tts(text: str, out_mp3: str):
-    communicate = edge_tts.Communicate(text, VOICE, rate=TTS_RATE)
-    await communicate.save(out_mp3)
+async def _synthesize_with_subs(text: str, out_mp3: str):
+    spoken = apply_pronunciation(text)
+    communicate = edge_tts.Communicate(spoken, VOICE, rate=TTS_RATE)
+    submaker = edge_tts.SubMaker()
+    audio_bytes = bytearray()
+
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            audio_bytes.extend(chunk["data"])
+        elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
+            submaker.feed(chunk)
+
+    with open(out_mp3, "wb") as f:
+        f.write(audio_bytes)
+    return submaker.cues
 
 
 def get_audio_duration(path: str) -> float:
@@ -112,72 +182,152 @@ def get_audio_duration(path: str) -> float:
     return float(out)
 
 
-def wrap_caption(text: str, max_chars_per_line: int = 18) -> str:
-    words = text.upper().split()
-    lines, current = [], []
-    for w in words:
-        if sum(len(x) for x in current) + len(current) + len(w) <= max_chars_per_line:
-            current.append(w)
+def generate_tts_safe(text: str, out_mp3: str, retries: int = 3):
+    last_err = None
+    for attempt in range(retries):
+        try:
+            cues = asyncio.run(_synthesize_with_subs(text, out_mp3))
+            dur = get_audio_duration(out_mp3)
+            if dur > 0.5:
+                return cues, dur
+            last_err = RuntimeError(f"Generated TTS audio too short ({dur:.2f}s)")
+        except Exception as e:
+            last_err = e
+    raise RuntimeError(f"TTS failed after {retries} attempts: {last_err}")
+
+
+def format_ass_time(sec: float) -> str:
+    sec = max(0.0, sec)
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = int(sec % 60)
+    cs = int(round((sec - int(sec)) * 100))
+    if cs == 100:
+        s += 1
+        cs = 0
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def build_ass_subtitles(cues, fallback_text: str, total_dur: float, out_ass: str, group_size: int = 3):
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 0
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Kinetic,{FONT_NAME},82,&H0000FFFF,&H00FFFFFF,&H00000000,&H99000000,-1,0,0,0,100,100,2,0,1,8,4,2,70,70,420,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    events = []
+    words_timed = []
+
+    for cue in cues:
+        start_s = cue.start.total_seconds()
+        end_s = cue.end.total_seconds()
+        txt = restore_display_spelling(str(cue.content).strip())
+        if not txt:
+            continue
+        parts = txt.split()
+        if len(parts) == 1:
+            words_timed.append((start_s, end_s, parts[0]))
         else:
-            if current:
-                lines.append(" ".join(current))
-            current = [w]
-    if current:
-        lines.append(" ".join(current))
-    # Escape characters that break FFmpeg drawtext
-    safe = "\n".join(lines).replace("'", "").replace(":", " -").replace("\\", "").replace("%", "")
-    return safe
+            step = max(0.08, (end_s - start_s) / len(parts))
+            for i, p in enumerate(parts):
+                words_timed.append((start_s + i * step, start_s + (i + 1) * step, p))
+
+    if not words_timed:
+        parts = fallback_text.split()
+        step = total_dur / max(len(parts), 1)
+        words_timed = [(i * step, (i + 1) * step, p) for i, p in enumerate(parts)]
+
+    # Group into punchy 2-3 word kinetic captions with slight pop animation
+    for i in range(0, len(words_timed), group_size):
+        chunk = words_timed[i:i + group_size]
+        start_s = chunk[0][0]
+        end_s = chunk[-1][1]
+        label = " ".join(w[2] for w in chunk).upper().replace("{", "").replace("}", "")
+        pop_tag = r"{\fscx110\fscy110\t(0,90,\fscx100\fscy100)}"
+        events.append(
+            f"Dialogue: 0,{format_ass_time(start_s)},{format_ass_time(end_s)},Kinetic,,0,0,0,,{pop_tag}{label}"
+        )
+
+    with open(out_ass, "w", encoding="utf-8") as f:
+        f.write(header + "\n".join(events) + "\n")
 
 
-def render_scene_clip(video_in: str, audio_in: str, caption: str, out_mp4: str):
-    # Trim dead tail silence to match voiceover tightly (+0.15s breathing room)
-    dur = max(1.8, get_audio_duration(audio_in) + 0.15)
-    safe_text = wrap_caption(caption)
-
-    # Subtle contrast/saturation boost + crisp bold yellow outlined caption
+def render_broll_segment(video_in: str, dur: float, out_mp4: str):
+    # Unified dark-tech color grade + smooth subtle zoom + bottom dark scrim for text pop
     vf = (
-        "scale=1080:1920:force_original_aspect_ratio=increase,"
-        "crop=1080:1920,"
-        "eq=contrast=1.08:saturation=1.12,"
-        f"drawtext=text='{safe_text}':fontcolor=yellow:fontsize=70:"
-        "line_spacing=12:borderw=7:bordercolor=black:"
-        "shadowx=4:shadowy=4:shadowcolor=black@0.85:"
-        "x=(w-text_w)/2:y=h*0.66"
+        "scale=1188:2112:force_original_aspect_ratio=increase,"
+        "crop=1080:1920:x='(iw-1080)/2':y='(ih-1920)/2',"
+        "zoompan=z='min(zoom+0.0008,1.08)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30,"
+        "eq=brightness=-0.05:contrast=1.12:saturation=0.90,"
+        "drawbox=x=0:y=1180:w=1080:h=520:color=black@0.32:t=fill"
     )
-    cmd = [
-        "ffmpeg", "-y", "-stream_loop", "-1", "-i", video_in, "-i", audio_in,
-        "-t", f"{dur:.2f}", "-vf", vf,
-        "-c:v", "libx264", "-preset", "veryfast", "-r", "30", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
-        "-af", "apad", "-shortest",
-        out_mp4,
-    ]
-    subprocess.run(cmd, check=True)
-
-
-def concat_and_mix_bgm(clip_paths: list, final_mp4: str, tmpdir: str):
-    list_file = os.path.join(tmpdir, "concat.txt")
-    with open(list_file, "w") as f:
-        for p in clip_paths:
-            f.write(f"file '{p}'\n")
-
-    raw_concat = os.path.join(tmpdir, "raw_concat.mp4")
     subprocess.run([
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_file,
-        "-c", "copy", raw_concat,
+        "ffmpeg", "-y", "-stream_loop", "-1", "-i", video_in,
+        "-t", f"{dur:.2f}", "-vf", vf,
+        "-an", "-c:v", "libx264", "-preset", "veryfast", "-r", "30", "-pix_fmt", "yuv420p",
+        out_mp4,
     ], check=True)
 
-    # Mix subtle 10% BGM if bgm.mp3 exists in the repo root
-    if os.path.exists(BGM_PATH):
+
+def concat_scenes_and_mix(scene_pairs: list, final_mp4: str, tmpdir: str):
+    """
+    Re-encodes all video+audio streams in ONE FFmpeg filtergraph so audio
+    never drops out midway through a Short.
+    scene_pairs: list of (video_path, audio_path, ass_path, dur)
+    """
+    rendered_scenes = []
+    for i, (v_path, a_path, ass_path, dur) in enumerate(scene_pairs):
+        out_scene = os.path.join(tmpdir, f"scene_final_{i}.mp4")
+        escaped_ass = ass_path.replace("\\", "/").replace(":", "\\:")
         subprocess.run([
-            "ffmpeg", "-y", "-i", raw_concat, "-stream_loop", "-1", "-i", BGM_PATH,
-            "-filter_complex", "[1:a]volume=0.10[bg];[0:a][bg]amix=inputs=2:duration=first:normalize=0[aout]",
-            "-map", "0:v", "-map", "[aout]",
-            "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest",
-            final_mp4,
+            "ffmpeg", "-y", "-i", v_path, "-i", a_path,
+            "-vf", f"ass='{escaped_ass}'",
+            "-t", f"{dur:.2f}",
+            "-c:v", "libx264", "-preset", "veryfast", "-r", "30", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+            "-af", "apad", "-shortest",
+            out_scene,
         ], check=True)
+        rendered_scenes.append(out_scene)
+
+    # Filtergraph concat (re-encoded audio = zero dropped trailing audio)
+    inputs = []
+    filter_parts = []
+    for i, p in enumerate(rendered_scenes):
+        inputs.extend(["-i", p])
+        filter_parts.append(f"[{i}:v][{i}:a]")
+
+    n = len(rendered_scenes)
+    concat_filter = "".join(filter_parts) + f"concat=n={n}:v=1:a=1[vcat][acat]"
+
+    if os.path.exists(BGM_PATH):
+        bgm_idx = n
+        inputs.extend(["-stream_loop", "-1", "-i", BGM_PATH])
+        full_filter = (
+            f"{concat_filter};"
+            f"[{bgm_idx}:a]volume=0.10,aresample=44100[bg];"
+            f"[acat][bg]amix=inputs=2:duration=first:normalize=0[aout]"
+        )
+        map_args = ["-map", "[vcat]", "-map", "[aout]"]
     else:
-        os.replace(raw_concat, final_mp4)
+        full_filter = concat_filter
+        map_args = ["-map", "[vcat]", "-map", "[acat]"]
+
+    subprocess.run([
+        "ffmpeg", "-y", *inputs,
+        "-filter_complex", full_filter,
+        *map_args,
+        "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+        final_mp4,
+    ], check=True)
 
 
 def process_queued_rows():
@@ -190,8 +340,8 @@ def process_queued_rows():
 
     headers = rows[0]
     col = {h.strip(): i + 1 for i, h in enumerate(headers)}
-
     found_queued = False
+
     for r_idx in range(1, len(rows)):
         row = rows[r_idx]
         sheet_row_num = r_idx + 1
@@ -220,51 +370,88 @@ def process_queued_rows():
                 raise ValueError("Script JSON has no scenes.")
 
             with tempfile.TemporaryDirectory() as tmpdir:
-                # 1. Generate full voiceover sample
                 full_vo = str(script.get("voiceover_full", "")).strip()
                 if full_vo:
                     full_mp3 = os.path.join(tmpdir, f"{idea_id}_voiceover.mp3")
-                    asyncio.run(generate_tts(full_vo, full_mp3))
+                    generate_tts_safe(full_vo, full_mp3)
                     vo_ref = send_telegram_file(full_mp3, f"Voiceover sample for {idea_id}", kind="audio")
                     sheet.update_cell(sheet_row_num, col["Voiceover_Sample_Drive_URL"], vo_ref)
 
-                # 2. Build each scene clip with unique film B-roll + tight TTS + bold captions
-                scene_clips = []
                 used_clip_ids = set()
-                fallback_queries = ["modern office laptop", "smartphone screen closeup", "typing keyboard dark", "tech workspace desk"]
+                fallback_queries = [
+                    "modern office laptop",
+                    "smartphone screen closeup",
+                    "typing keyboard dark",
+                    "tech workspace desk",
+                    "developer coding screen",
+                ]
+                scene_pairs = []
 
                 for idx, s in enumerate(scenes):
                     vo_text = str(s.get("voiceover", "")).strip()
                     if not vo_text:
-                        continue  # Skip empty scenes so there is no dead silence
+                        continue
 
                     s_mp3 = os.path.join(tmpdir, f"s_{idx}.mp3")
-                    s_raw = os.path.join(tmpdir, f"s_{idx}_raw.mp4")
-                    s_out = os.path.join(tmpdir, f"s_{idx}_out.mp4")
+                    s_ass = os.path.join(tmpdir, f"s_{idx}.ass")
+                    cues, audio_dur = generate_tts_safe(vo_text, s_mp3)
+                    scene_dur = audio_dur + 0.12
+                    build_ass_subtitles(cues, vo_text, audio_dur, s_ass, group_size=3)
 
-                    asyncio.run(generate_tts(vo_text, s_mp3))
                     query = str(s.get("visual_cue", "modern office laptop")).strip()
-                    ok = fetch_pixabay_clip(query, s_raw, used_clip_ids)
-                    if not ok:
-                        for fq in fallback_queries:
-                            if fetch_pixabay_clip(fq, s_raw, used_clip_ids):
-                                ok = True
-                                break
-                    if not ok:
-                        raise RuntimeError(f"Could not find unique Pixabay film clip for scene {idx + 1} ({query})")
 
-                    render_scene_clip(s_raw, s_mp3, str(s.get("on_screen_text", "")), s_out)
-                    scene_clips.append(s_out)
+                    # Split scenes longer than 4s into 2 fast B-roll cuts for higher retention
+                    if scene_dur > 4.0:
+                        half = scene_dur / 2.0
+                        part_clips = []
+                        for p_idx in range(2):
+                            raw_p = os.path.join(tmpdir, f"s_{idx}_raw_{p_idx}.mp4")
+                            cut_p = os.path.join(tmpdir, f"s_{idx}_cut_{p_idx}.mp4")
+                            q = query if p_idx == 0 else fallback_queries[(idx + p_idx) % len(fallback_queries)]
+                            ok = fetch_pixabay_clip(q, raw_p, used_clip_ids)
+                            if not ok:
+                                for fq in fallback_queries:
+                                    if fetch_pixabay_clip(fq, raw_p, used_clip_ids):
+                                        ok = True
+                                        break
+                            if not ok:
+                                raise RuntimeError(f"Could not find sharp Pixabay clip for scene {idx + 1} part {p_idx + 1}")
+                            render_broll_segment(raw_p, half, cut_p)
+                            part_clips.append(cut_p)
 
-                if not scene_clips:
-                    raise ValueError("No valid scenes with voiceover were rendered.")
+                        v_combined = os.path.join(tmpdir, f"s_{idx}_v.mp4")
+                        plist = os.path.join(tmpdir, f"s_{idx}_plist.txt")
+                        with open(plist, "w") as f:
+                            for cp in part_clips:
+                                f.write(f"file '{cp}'\n")
+                        subprocess.run([
+                            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", plist,
+                            "-c", "copy", v_combined,
+                        ], check=True)
+                    else:
+                        raw_p = os.path.join(tmpdir, f"s_{idx}_raw.mp4")
+                        v_combined = os.path.join(tmpdir, f"s_{idx}_v.mp4")
+                        ok = fetch_pixabay_clip(query, raw_p, used_clip_ids)
+                        if not ok:
+                            for fq in fallback_queries:
+                                if fetch_pixabay_clip(fq, raw_p, used_clip_ids):
+                                    ok = True
+                                    break
+                        if not ok:
+                            raise RuntimeError(f"Could not find sharp Pixabay clip for scene {idx + 1}")
+                        render_broll_segment(raw_p, scene_dur, v_combined)
 
-                # 3. Concatenate + mix BGM + send to Telegram
+                    scene_pairs.append((v_combined, s_mp3, s_ass, scene_dur))
+
+                if not scene_pairs:
+                    raise ValueError("No valid scenes rendered.")
+
                 final_mp4 = os.path.join(tmpdir, f"{idea_id}_short.mp4")
-                concat_and_mix_bgm(scene_clips, final_mp4, tmpdir)
+                concat_scenes_and_mix(scene_pairs, final_mp4, tmpdir)
+
                 short_ref = send_telegram_file(
                     final_mp4,
-                    f"Short Rendered for {idea_id}!\nTitle: {script.get('title', idea_id)}\nScenes: {len(scene_clips)}",
+                    f"Short Rendered for {idea_id}!\nTitle: {script.get('title', idea_id)}\nScenes: {len(scene_pairs)}",
                     kind="video",
                 )
 
