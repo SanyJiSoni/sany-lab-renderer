@@ -263,7 +263,7 @@ def render_broll_segment(video_in: str, dur: float, out_mp4: str):
     # Unified dark-tech color grade + smooth subtle zoom + bottom dark scrim for text pop
     vf = (
         "scale=1188:2112:force_original_aspect_ratio=increase,"
-        "crop=1080:1920:x='(iw-1080)/2':y='(ih-1920)/2',"
+        "crop=1080:1920:x='(iw-1080)/2':y='(ih-1920)/2',setsar=1,"
         "zoompan=z='min(zoom+0.0008,1.08)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30,"
         "eq=brightness=-0.05:contrast=1.12:saturation=0.90,"
         "drawbox=x=0:y=1180:w=1080:h=520:color=black@0.32:t=fill"
@@ -275,44 +275,53 @@ def render_broll_segment(video_in: str, dur: float, out_mp4: str):
         out_mp4,
     ], check=True)
 
+def run_ffmpeg(cmd: list):
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        err_tail = "\n".join(res.stderr.strip().splitlines()[-12:])
+        raise RuntimeError(f"FFmpeg failed ({res.returncode}):\n{err_tail}")
+
 
 def concat_scenes_and_mix(scene_pairs: list, final_mp4: str, tmpdir: str):
     """
-    Re-encodes all video+audio streams in ONE FFmpeg filtergraph so audio
-    never drops out midway through a Short.
-    scene_pairs: list of (video_path, audio_path, ass_path, dur)
+    Re-encodes all video+audio streams in normalized format so concat and amix
+    never fail on mismatched SAR, sample rate, or channel layout.
     """
     rendered_scenes = []
     for i, (v_path, a_path, ass_path, dur) in enumerate(scene_pairs):
         out_scene = os.path.join(tmpdir, f"scene_final_{i}.mp4")
         escaped_ass = ass_path.replace("\\", "/").replace(":", "\\:")
-        subprocess.run([
+        run_ffmpeg([
             "ffmpeg", "-y", "-i", v_path, "-i", a_path,
-            "-vf", f"ass='{escaped_ass}'",
+            "-vf", f"ass='{escaped_ass}',setsar=1,fps=30",
             "-t", f"{dur:.2f}",
             "-c:v", "libx264", "-preset", "veryfast", "-r", "30", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
-            "-af", "apad", "-shortest",
+            "-af", "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,apad",
+            "-shortest",
             out_scene,
-        ], check=True)
+        ])
         rendered_scenes.append(out_scene)
 
-    # Filtergraph concat (re-encoded audio = zero dropped trailing audio)
+    # Normalize every stream inside the filtergraph before concat
     inputs = []
-    filter_parts = []
+    norm_parts = []
+    concat_inputs = []
     for i, p in enumerate(rendered_scenes):
         inputs.extend(["-i", p])
-        filter_parts.append(f"[{i}:v][{i}:a]")
+        norm_parts.append(f"[{i}:v]scale=1080:1920,setsar=1,fps=30[v{i}]")
+        norm_parts.append(f"[{i}:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[a{i}]")
+        concat_inputs.append(f"[v{i}][a{i}]")
 
     n = len(rendered_scenes)
-    concat_filter = "".join(filter_parts) + f"concat=n={n}:v=1:a=1[vcat][acat]"
+    concat_filter = ";".join(norm_parts) + ";" + "".join(concat_inputs) + f"concat=n={n}:v=1:a=1[vcat][acat]"
 
     if os.path.exists(BGM_PATH):
         bgm_idx = n
         inputs.extend(["-stream_loop", "-1", "-i", BGM_PATH])
         full_filter = (
             f"{concat_filter};"
-            f"[{bgm_idx}:a]volume=0.10,aresample=44100[bg];"
+            f"[{bgm_idx}:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=0.10[bg];"
             f"[acat][bg]amix=inputs=2:duration=first:normalize=0[aout]"
         )
         map_args = ["-map", "[vcat]", "-map", "[aout]"]
@@ -320,15 +329,14 @@ def concat_scenes_and_mix(scene_pairs: list, final_mp4: str, tmpdir: str):
         full_filter = concat_filter
         map_args = ["-map", "[vcat]", "-map", "[acat]"]
 
-    subprocess.run([
+    run_ffmpeg([
         "ffmpeg", "-y", *inputs,
         "-filter_complex", full_filter,
         *map_args,
         "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
         final_mp4,
-    ], check=True)
-
+    ])
 
 def process_queued_rows():
     gc, drive = get_google_clients()
