@@ -413,4 +413,175 @@ def build_video_from_script(script: dict, idea_id: str, tmpdir: str, final_mp4: 
                 render_broll_segment(raw_p, half, cut_p)
                 part_clips.append(cut_p)
 
-            v_combined = os.path.join(
+           v_combined = os.path.join(tmpdir, f"s_{idx}_v.mp4")
+            ok = fetch_pixabay_clip(query, raw_p, used_clip_ids)
+            if not ok:
+                for fq in fallback_queries:
+                    if fetch_pixabay_clip(fq, raw_p, used_clip_ids):
+                        ok = True
+                        break
+            if not ok:
+                raise RuntimeError(f"Could not find sharp Pixabay clip for scene {idx + 1}")
+            render_broll_segment(raw_p, scene_dur, v_combined)
+
+        scene_pairs.append((v_combined, s_mp3, s_ass, scene_dur))
+
+    if not scene_pairs:
+        raise ValueError("No valid scenes rendered.")
+
+    concat_scenes_and_mix(scene_pairs, final_mp4, tmpdir)
+    return len(scene_pairs), vo_ref
+
+
+def upload_short_to_youtube(video_path: str, script: dict, privacy: str = YT_PRIVACY) -> str:
+    youtube = get_youtube_client()
+    raw_title = str(script.get("title", "AI Short")).strip()
+    if "#shorts" not in raw_title.lower():
+        raw_title = f"{raw_title} #Shorts"
+    title = raw_title[:100]
+
+    desc = str(script.get("description", "")).strip()
+    cta = str(script.get("cta", "")).strip()
+    full_description = f"{desc}\n\n{cta}\n\n#Shorts #AI #TechNews"[:5000]
+
+    tags = script.get("tags", ["AI", "Tech Shorts", "Artificial Intelligence", "Shorts"])
+    if not isinstance(tags, list):
+        tags = ["AI", "Tech Shorts", "Shorts"]
+
+    body = {
+        "snippet": {
+            "title": title,
+            "description": full_description,
+            "tags": [str(t)[:30] for t in tags][:15],
+            "categoryId": "28",  # Science & Technology
+        },
+        "status": {
+            "privacyStatus": privacy,
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+    media = MediaFileUpload(video_path, mimetype="video/mp4", chunksize=-1, resumable=True)
+    req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    resp = None
+    while resp is None:
+        _, resp = req.next_chunk()
+    video_id = resp["id"]
+    return f"https://youtube.com/shorts/{video_id}"
+
+
+def process_queued_rows():
+    gc, drive = get_google_clients()
+    sheet = gc.open_by_key(SPREADSHEET_ID).worksheet("04_Scripts_Production")
+    rows = sheet.get_all_values()
+    if len(rows) < 2:
+        print("No rows in 04_Scripts_Production.")
+        return
+
+    headers = rows[0]
+    col = {h.strip(): i + 1 for i, h in enumerate(headers)}
+    found_queued = False
+
+    for r_idx in range(1, len(rows)):
+        row = rows[r_idx]
+        sheet_row_num = r_idx + 1
+        render_status = row[col["Render_Status"] - 1].strip()
+        script_approval = row[col["Script_Approval"] - 1].strip()
+
+        if render_status != "Queued" or script_approval != "Approved":
+            continue
+
+        found_queued = True
+        idea_id = row[col["Idea_ID"] - 1].strip()
+        script_url = row[col["Script_Doc_Drive_URL"] - 1].strip()
+        file_id = extract_drive_file_id(script_url)
+        if not file_id:
+            sheet.update_cell(sheet_row_num, col["Render_Status"], "Failed")
+            send_telegram(f"Render failed for {idea_id}: Invalid Script Drive URL.")
+            continue
+
+        sheet.update_cell(sheet_row_num, col["Render_Status"], "Rendering")
+
+        try:
+            raw_json = drive.files().get_media(fileId=file_id).execute().decode("utf-8")
+            script = json.loads(raw_json)
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                final_mp4 = os.path.join(tmpdir, f"{idea_id}_short.mp4")
+                num_scenes, vo_ref = build_video_from_script(
+                    script, idea_id, tmpdir, final_mp4, send_vo_sample=True
+                )
+                if vo_ref:
+                    sheet.update_cell(sheet_row_num, col["Voiceover_Sample_Drive_URL"], vo_ref)
+
+                short_ref = send_telegram_file(
+                    final_mp4,
+                    f"Short Rendered for {idea_id}!\nTitle: {script.get('title', idea_id)}\nScenes: {num_scenes}",
+                    kind="video",
+                    idea_id=idea_id,
+                )
+
+                sheet.update_cell(sheet_row_num, col["Final_Short_Drive_URL"], short_ref)
+                sheet.update_cell(sheet_row_num, col["Render_Status"], "Done")
+
+        except Exception as e:
+            sheet.update_cell(sheet_row_num, col["Render_Status"], "Failed")
+            send_telegram(f"Render error for {idea_id}: {e}")
+            raise
+
+    if not found_queued:
+        print("No rows with Script_Approval=Approved and Render_Status=Queued.")
+
+
+def process_approved_uploads():
+    gc, drive = get_google_clients()
+    sheet = gc.open_by_key(SPREADSHEET_ID).worksheet("04_Scripts_Production")
+    rows = sheet.get_all_values()
+    if len(rows) < 2:
+        return
+
+    headers = rows[0]
+    col = {h.strip(): i + 1 for i, h in enumerate(headers)}
+    found_upload = False
+
+    for r_idx in range(1, len(rows)):
+        row = rows[r_idx]
+        sheet_row_num = r_idx + 1
+        render_status = row[col["Render_Status"] - 1].strip()
+        upload_approval = row[col["Upload_Approval"] - 1].strip()
+        yt_url = row[col["YouTube_Short_URL"] - 1].strip()
+
+        if render_status != "Done" or upload_approval != "Approved" or yt_url:
+            continue
+
+        found_upload = True
+        idea_id = row[col["Idea_ID"] - 1].strip()
+        script_url = row[col["Script_Doc_Drive_URL"] - 1].strip()
+        file_id = extract_drive_file_id(script_url)
+        if not file_id:
+            send_telegram(f"YouTube upload skipped for {idea_id}: Invalid Script Drive URL.")
+            continue
+
+        try:
+            raw_json = drive.files().get_media(fileId=file_id).execute().decode("utf-8")
+            script = json.loads(raw_json)
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                final_mp4 = os.path.join(tmpdir, f"{idea_id}_upload.mp4")
+                build_video_from_script(script, idea_id, tmpdir, final_mp4, send_vo_sample=False)
+                url = upload_short_to_youtube(final_mp4, script, privacy=YT_PRIVACY)
+                sheet.update_cell(sheet_row_num, col["YouTube_Short_URL"], url)
+                send_telegram(
+                    f"Published {idea_id} to YouTube ({YT_PRIVACY})!\n\n"
+                    f"Title: {script.get('title', idea_id)}\n{url}"
+                )
+        except Exception as e:
+            send_telegram(f"YouTube upload error for {idea_id}: {e}")
+            raise
+
+    if not found_upload:
+        print("No rows with Render_Status=Done, Upload_Approval=Approved, and empty YouTube_Short_URL.")
+
+
+if __name__ == "__main__":
+    process_queued_rows()
+    process_approved_uploads()
