@@ -14,7 +14,13 @@ SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
 PIXABAY_API_KEY = os.environ["PIXABAY_API_KEY"]
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-VOICE = os.environ.get("TTS_VOICE", "en-IN-PrabhatNeural")  # Use "hi-IN-MadhurNeural" for heavier Hindi
+
+# Voice options:
+# - en-IN-PrabhatNeural (English / light Hinglish)
+# - hi-IN-MadhurNeural  (Heavier Hindi / Hinglish)
+VOICE = os.environ.get("TTS_VOICE", "en-IN-PrabhatNeural")
+TTS_RATE = os.environ.get("TTS_RATE", "+12%")  # Slightly faster for Shorts retention
+BGM_PATH = "bgm.mp3"
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -59,35 +65,42 @@ def send_telegram_file(file_path: str, caption: str, kind: str = "video") -> str
     return f"tg_msg:{data['result']['message_id']}"
 
 
-def fetch_pixabay_clip(query: str, out_path: str) -> bool:
+def fetch_pixabay_clip(query: str, out_path: str, used_ids: set) -> bool:
     r = requests.get(
         "https://pixabay.com/api/videos/",
         params={
             "key": PIXABAY_API_KEY,
             "q": query,
-            "per_page": 5,
+            "video_type": "film",       # Excludes cartoon/vector silhouettes
+            "per_page": 10,
             "safesearch": "true",
         },
         timeout=20,
     )
     if r.status_code != 200:
         return False
+
     hits = r.json().get("hits", [])
+    # Prefer unused clips first so no two scenes look identical
     for hit in hits:
+        vid_id = hit.get("id")
+        if vid_id in used_ids:
+            continue
         videos = hit.get("videos", {})
         candidate = videos.get("large") or videos.get("medium") or videos.get("small")
         video_url = candidate.get("url") if isinstance(candidate, dict) else None
         if video_url:
             vr = requests.get(video_url, timeout=45)
-            if vr.status_code == 200 and len(vr.content) > 10000:
+            if vr.status_code == 200 and len(vr.content) > 50000:
                 with open(out_path, "wb") as f:
                     f.write(vr.content)
+                used_ids.add(vid_id)
                 return True
     return False
 
 
 async def generate_tts(text: str, out_mp3: str):
-    communicate = edge_tts.Communicate(text, VOICE)
+    communicate = edge_tts.Communicate(text, VOICE, rate=TTS_RATE)
     await communicate.save(out_mp3)
 
 
@@ -99,34 +112,72 @@ def get_audio_duration(path: str) -> float:
     return float(out)
 
 
+def wrap_caption(text: str, max_chars_per_line: int = 18) -> str:
+    words = text.upper().split()
+    lines, current = [], []
+    for w in words:
+        if sum(len(x) for x in current) + len(current) + len(w) <= max_chars_per_line:
+            current.append(w)
+        else:
+            if current:
+                lines.append(" ".join(current))
+            current = [w]
+    if current:
+        lines.append(" ".join(current))
+    # Escape characters that break FFmpeg drawtext
+    safe = "\n".join(lines).replace("'", "").replace(":", " -").replace("\\", "").replace("%", "")
+    return safe
+
+
 def render_scene_clip(video_in: str, audio_in: str, caption: str, out_mp4: str):
-    dur = max(1.5, get_audio_duration(audio_in))
-    safe_text = caption.replace("'", "").replace(":", " -").replace("\\", "")
+    # Trim dead tail silence to match voiceover tightly (+0.15s breathing room)
+    dur = max(1.8, get_audio_duration(audio_in) + 0.15)
+    safe_text = wrap_caption(caption)
+
+    # Subtle contrast/saturation boost + crisp bold yellow outlined caption
     vf = (
         "scale=1080:1920:force_original_aspect_ratio=increase,"
         "crop=1080:1920,"
-        f"drawtext=text='{safe_text}':fontcolor=white:fontsize=54:"
-        "box=1:boxcolor=black@0.55:boxborderw=18:"
-        "x=(w-text_w)/2:y=h*0.72"
+        "eq=contrast=1.08:saturation=1.12,"
+        f"drawtext=text='{safe_text}':fontcolor=yellow:fontsize=70:"
+        "line_spacing=12:borderw=7:bordercolor=black:"
+        "shadowx=4:shadowy=4:shadowcolor=black@0.85:"
+        "x=(w-text_w)/2:y=h*0.66"
     )
     cmd = [
         "ffmpeg", "-y", "-stream_loop", "-1", "-i", video_in, "-i", audio_in,
         "-t", f"{dur:.2f}", "-vf", vf,
-        "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-shortest", out_mp4,
+        "-c:v", "libx264", "-preset", "veryfast", "-r", "30", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+        "-af", "apad", "-shortest",
+        out_mp4,
     ]
     subprocess.run(cmd, check=True)
 
 
-def concat_clips(clip_paths: list, final_mp4: str, tmpdir: str):
+def concat_and_mix_bgm(clip_paths: list, final_mp4: str, tmpdir: str):
     list_file = os.path.join(tmpdir, "concat.txt")
     with open(list_file, "w") as f:
         for p in clip_paths:
             f.write(f"file '{p}'\n")
+
+    raw_concat = os.path.join(tmpdir, "raw_concat.mp4")
     subprocess.run([
         "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_file,
-        "-c", "copy", final_mp4,
+        "-c", "copy", raw_concat,
     ], check=True)
+
+    # Mix subtle 10% BGM if bgm.mp3 exists in the repo root
+    if os.path.exists(BGM_PATH):
+        subprocess.run([
+            "ffmpeg", "-y", "-i", raw_concat, "-stream_loop", "-1", "-i", BGM_PATH,
+            "-filter_complex", "[1:a]volume=0.10[bg];[0:a][bg]amix=inputs=2:duration=first:normalize=0[aout]",
+            "-map", "0:v", "-map", "[aout]",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest",
+            final_mp4,
+        ], check=True)
+    else:
+        os.replace(raw_concat, final_mp4)
 
 
 def process_queued_rows():
@@ -169,36 +220,51 @@ def process_queued_rows():
                 raise ValueError("Script JSON has no scenes.")
 
             with tempfile.TemporaryDirectory() as tmpdir:
-                # 1. Generate and send full voiceover sample to Telegram
-                full_mp3 = os.path.join(tmpdir, f"{idea_id}_voiceover.mp3")
-                asyncio.run(generate_tts(script.get("voiceover_full", ""), full_mp3))
-                vo_ref = send_telegram_file(full_mp3, f"Voiceover sample for {idea_id}", kind="audio")
-                sheet.update_cell(sheet_row_num, col["Voiceover_Sample_Drive_URL"], vo_ref)
+                # 1. Generate full voiceover sample
+                full_vo = str(script.get("voiceover_full", "")).strip()
+                if full_vo:
+                    full_mp3 = os.path.join(tmpdir, f"{idea_id}_voiceover.mp3")
+                    asyncio.run(generate_tts(full_vo, full_mp3))
+                    vo_ref = send_telegram_file(full_mp3, f"Voiceover sample for {idea_id}", kind="audio")
+                    sheet.update_cell(sheet_row_num, col["Voiceover_Sample_Drive_URL"], vo_ref)
 
-                # 2. Build each scene clip with Pixabay B-roll + TTS + burned caption
+                # 2. Build each scene clip with unique film B-roll + tight TTS + bold captions
                 scene_clips = []
+                used_clip_ids = set()
+                fallback_queries = ["modern office laptop", "smartphone screen closeup", "typing keyboard dark", "tech workspace desk"]
+
                 for idx, s in enumerate(scenes):
+                    vo_text = str(s.get("voiceover", "")).strip()
+                    if not vo_text:
+                        continue  # Skip empty scenes so there is no dead silence
+
                     s_mp3 = os.path.join(tmpdir, f"s_{idx}.mp3")
                     s_raw = os.path.join(tmpdir, f"s_{idx}_raw.mp4")
                     s_out = os.path.join(tmpdir, f"s_{idx}_out.mp4")
 
-                    asyncio.run(generate_tts(s.get("voiceover", ""), s_mp3))
-                    query = s.get("visual_cue", "artificial intelligence")
-                    ok = fetch_pixabay_clip(query, s_raw)
+                    asyncio.run(generate_tts(vo_text, s_mp3))
+                    query = str(s.get("visual_cue", "modern office laptop")).strip()
+                    ok = fetch_pixabay_clip(query, s_raw, used_clip_ids)
                     if not ok:
-                        ok = fetch_pixabay_clip("technology abstract", s_raw)
+                        for fq in fallback_queries:
+                            if fetch_pixabay_clip(fq, s_raw, used_clip_ids):
+                                ok = True
+                                break
                     if not ok:
-                        raise RuntimeError(f"Could not download Pixabay video for scene {idx + 1} ({query})")
+                        raise RuntimeError(f"Could not find unique Pixabay film clip for scene {idx + 1} ({query})")
 
-                    render_scene_clip(s_raw, s_mp3, s.get("on_screen_text", ""), s_out)
+                    render_scene_clip(s_raw, s_mp3, str(s.get("on_screen_text", "")), s_out)
                     scene_clips.append(s_out)
 
-                # 3. Concatenate into final 9:16 Short and send to Telegram
+                if not scene_clips:
+                    raise ValueError("No valid scenes with voiceover were rendered.")
+
+                # 3. Concatenate + mix BGM + send to Telegram
                 final_mp4 = os.path.join(tmpdir, f"{idea_id}_short.mp4")
-                concat_clips(scene_clips, final_mp4, tmpdir)
+                concat_and_mix_bgm(scene_clips, final_mp4, tmpdir)
                 short_ref = send_telegram_file(
                     final_mp4,
-                    f"Short Rendered for {idea_id}!\nTitle: {script.get('title', idea_id)}\nReview and set Upload_Approval to Approved when ready.",
+                    f"Short Rendered for {idea_id}!\nTitle: {script.get('title', idea_id)}\nScenes: {len(scene_clips)}",
                     kind="video",
                 )
 
