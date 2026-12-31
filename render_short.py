@@ -413,7 +413,18 @@ def build_video_from_script(script: dict, idea_id: str, tmpdir: str, final_mp4: 
                 render_broll_segment(raw_p, half, cut_p)
                 part_clips.append(cut_p)
 
-           v_combined = os.path.join(tmpdir, f"s_{idx}_v.mp4")
+ v_combined = os.path.join(tmpdir, f"s_{idx}_v.mp4")
+            plist = os.path.join(tmpdir, f"s_{idx}_plist.txt")
+            with open(plist, "w") as f:
+                for cp in part_clips:
+                    f.write(f"file '{cp}'\n")
+            run_ffmpeg([
+                "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", plist,
+                "-c", "copy", v_combined,
+            ])
+        else:
+            raw_p = os.path.join(tmpdir, f"s_{idx}_raw.mp4")
+            v_combined = os.path.join(tmpdir, f"s_{idx}_v.mp4")
             ok = fetch_pixabay_clip(query, raw_p, used_clip_ids)
             if not ok:
                 for fq in fallback_queries:
