@@ -8,8 +8,10 @@ import cv2
 import edge_tts
 import gspread
 import requests
-from google.oauth2.service_account import Credentials
+from google.oauth2.credentials import Credentials as OAuthCredentials
+from google.oauth2.service_account import Credentials as SACredentials
 from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
 
 SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
 PIXABAY_API_KEY = os.environ["PIXABAY_API_KEY"]
@@ -18,6 +20,7 @@ TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
 VOICE = os.environ.get("TTS_VOICE", "en-IN-PrabhatNeural")
 TTS_RATE = os.environ.get("TTS_RATE", "+12%")
+YT_PRIVACY = os.environ.get("YT_PRIVACY", "unlisted")  # Switch to "public" after your first test upload
 BGM_PATH = "bgm.mp3"
 FONT_NAME = "Montserrat"
 
@@ -41,10 +44,22 @@ SCOPES = [
 
 def get_google_clients():
     sa_info = json.loads(os.environ["GOOGLE_SA_JSON"])
-    creds = Credentials.from_service_account_info(sa_info, scopes=SCOPES)
+    creds = SACredentials.from_service_account_info(sa_info, scopes=SCOPES)
     gc = gspread.authorize(creds)
     drive = build("drive", "v3", credentials=creds)
     return gc, drive
+
+
+def get_youtube_client():
+    creds = OAuthCredentials(
+        token=None,
+        refresh_token=os.environ["YT_REFRESH_TOKEN"],
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=os.environ["YT_CLIENT_ID"],
+        client_secret=os.environ["YT_CLIENT_SECRET"],
+        scopes=["https://www.googleapis.com/auth/youtube.upload"],
+    )
+    return build("youtube", "v3", credentials=creds)
 
 
 def extract_drive_file_id(url: str) -> str:
@@ -60,13 +75,25 @@ def send_telegram(text: str):
     )
 
 
-def send_telegram_file(file_path: str, caption: str, kind: str = "video") -> str:
+def send_telegram_file(file_path: str, caption: str, kind: str = "video", idea_id: str = "") -> str:
     endpoint = "sendVideo" if kind == "video" else "sendAudio"
     field = "video" if kind == "video" else "audio"
+    data_payload = {"chat_id": TELEGRAM_CHAT_ID, "caption": caption}
+
+    if kind == "video" and idea_id:
+        data_payload["reply_markup"] = json.dumps({
+            "inline_keyboard": [
+                [
+                    {"text": "🚀 Post to YouTube", "callback_data": f"POST:{idea_id}"},
+                    {"text": "🔄 Regenerate", "callback_data": f"REGEN:{idea_id}"},
+                ]
+            ]
+        })
+
     with open(file_path, "rb") as f:
         res = requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{endpoint}",
-            data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption},
+            data=data_payload,
             files={field: f},
             timeout=120,
         )
@@ -74,6 +101,13 @@ def send_telegram_file(file_path: str, caption: str, kind: str = "video") -> str
     if not data.get("ok"):
         raise RuntimeError(f"Telegram {endpoint} failed: {data}")
     return f"tg_msg:{data['result']['message_id']}"
+
+
+def run_ffmpeg(cmd: list):
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        err_tail = "\n".join(res.stderr.strip().splitlines()[-12:])
+        raise RuntimeError(f"FFmpeg failed ({res.returncode}):\n{err_tail}")
 
 
 def apply_pronunciation(text: str) -> str:
@@ -84,7 +118,6 @@ def apply_pronunciation(text: str) -> str:
 
 
 def restore_display_spelling(text: str) -> str:
-    # Undo phonetic tweaks so viewers see the real spelling on screen
     text = re.sub(r"\bGrock\b", "Grok", text, flags=re.IGNORECASE)
     text = re.sub(r"\bEe-lon\b", "Elon", text, flags=re.IGNORECASE)
     text = re.sub(r"\bOpen A I\b", "OpenAI", text, flags=re.IGNORECASE)
@@ -129,7 +162,7 @@ def fetch_pixabay_clip(query: str, out_path: str, used_ids: set) -> bool:
         return False
 
     hits = r.json().get("hits", [])
-    # Prefer sharper / closer-to-vertical aspect ratios first
+
     def hit_score(h):
         v = h.get("videos", {}).get("large") or h.get("videos", {}).get("medium") or {}
         w, ht = v.get("width", 1920), v.get("height", 1080)
@@ -184,7 +217,7 @@ def get_audio_duration(path: str) -> float:
 
 def generate_tts_safe(text: str, out_mp3: str, retries: int = 3):
     last_err = None
-    for attempt in range(retries):
+    for _ in range(retries):
         try:
             cues = asyncio.run(_synthesize_with_subs(text, out_mp3))
             dur = get_audio_duration(out_mp3)
@@ -244,7 +277,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         step = total_dur / max(len(parts), 1)
         words_timed = [(i * step, (i + 1) * step, p) for i, p in enumerate(parts)]
 
-    # Group into punchy 2-3 word kinetic captions with slight pop animation
     for i in range(0, len(words_timed), group_size):
         chunk = words_timed[i:i + group_size]
         start_s = chunk[0][0]
@@ -260,7 +292,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def render_broll_segment(video_in: str, dur: float, out_mp4: str):
-    # Unified dark-tech color grade + smooth subtle zoom + bottom dark scrim for text pop
     vf = (
         "scale=1188:2112:force_original_aspect_ratio=increase,"
         "crop=1080:1920:x='(iw-1080)/2':y='(ih-1920)/2',setsar=1,"
@@ -268,25 +299,15 @@ def render_broll_segment(video_in: str, dur: float, out_mp4: str):
         "eq=brightness=-0.05:contrast=1.12:saturation=0.90,"
         "drawbox=x=0:y=1180:w=1080:h=520:color=black@0.32:t=fill"
     )
-    subprocess.run([
+    run_ffmpeg([
         "ffmpeg", "-y", "-stream_loop", "-1", "-i", video_in,
         "-t", f"{dur:.2f}", "-vf", vf,
         "-an", "-c:v", "libx264", "-preset", "veryfast", "-r", "30", "-pix_fmt", "yuv420p",
         out_mp4,
-    ], check=True)
-
-def run_ffmpeg(cmd: list):
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        err_tail = "\n".join(res.stderr.strip().splitlines()[-12:])
-        raise RuntimeError(f"FFmpeg failed ({res.returncode}):\n{err_tail}")
+    ])
 
 
 def concat_scenes_and_mix(scene_pairs: list, final_mp4: str, tmpdir: str):
-    """
-    Re-encodes all video+audio streams in normalized format so concat and amix
-    never fail on mismatched SAR, sample rate, or channel layout.
-    """
     rendered_scenes = []
     for i, (v_path, a_path, ass_path, dur) in enumerate(scene_pairs):
         out_scene = os.path.join(tmpdir, f"scene_final_{i}.mp4")
@@ -303,7 +324,6 @@ def concat_scenes_and_mix(scene_pairs: list, final_mp4: str, tmpdir: str):
         ])
         rendered_scenes.append(out_scene)
 
-    # Normalize every stream inside the filtergraph before concat
     inputs = []
     norm_parts = []
     concat_inputs = []
@@ -338,142 +358,86 @@ def concat_scenes_and_mix(scene_pairs: list, final_mp4: str, tmpdir: str):
         final_mp4,
     ])
 
-def process_queued_rows():
-    gc, drive = get_google_clients()
-    sheet = gc.open_by_key(SPREADSHEET_ID).worksheet("04_Scripts_Production")
-    rows = sheet.get_all_values()
-    if len(rows) < 2:
-        print("No rows in 04_Scripts_Production.")
-        return
 
-    headers = rows[0]
-    col = {h.strip(): i + 1 for i, h in enumerate(headers)}
-    found_queued = False
+def build_video_from_script(script: dict, idea_id: str, tmpdir: str, final_mp4: str, send_vo_sample: bool = False):
+    scenes = script.get("scenes", [])
+    if not scenes:
+        raise ValueError("Script JSON has no scenes.")
 
-    for r_idx in range(1, len(rows)):
-        row = rows[r_idx]
-        sheet_row_num = r_idx + 1
-        render_status = row[col["Render_Status"] - 1].strip()
-        script_approval = row[col["Script_Approval"] - 1].strip()
+    vo_ref = ""
+    if send_vo_sample:
+        full_vo = str(script.get("voiceover_full", "")).strip()
+        if full_vo:
+            full_mp3 = os.path.join(tmpdir, f"{idea_id}_voiceover.mp3")
+            generate_tts_safe(full_vo, full_mp3)
+            vo_ref = send_telegram_file(full_mp3, f"Voiceover sample for {idea_id}", kind="audio")
 
-        if render_status != "Queued" or script_approval != "Approved":
+    used_clip_ids = set()
+    fallback_queries = [
+        "modern office laptop",
+        "smartphone screen closeup",
+        "typing keyboard dark",
+        "tech workspace desk",
+        "developer coding screen",
+    ]
+    scene_pairs = []
+
+    for idx, s in enumerate(scenes):
+        vo_text = str(s.get("voiceover", "")).strip()
+        if not vo_text:
             continue
 
-        found_queued = True
-        idea_id = row[col["Idea_ID"] - 1].strip()
-        script_url = row[col["Script_Doc_Drive_URL"] - 1].strip()
-        file_id = extract_drive_file_id(script_url)
-        if not file_id:
-            sheet.update_cell(sheet_row_num, col["Render_Status"], "Failed")
-            send_telegram(f"Render failed for {idea_id}: Invalid Script Drive URL.")
-            continue
+        s_mp3 = os.path.join(tmpdir, f"s_{idx}.mp3")
+        s_ass = os.path.join(tmpdir, f"s_{idx}.ass")
+        cues, audio_dur = generate_tts_safe(vo_text, s_mp3)
+        scene_dur = audio_dur + 0.12
+        build_ass_subtitles(cues, vo_text, audio_dur, s_ass, group_size=3)
 
-        sheet.update_cell(sheet_row_num, col["Render_Status"], "Rendering")
+        query = str(s.get("visual_cue", "modern office laptop")).strip()
 
-        try:
-            raw_json = drive.files().get_media(fileId=file_id).execute().decode("utf-8")
-            script = json.loads(raw_json)
-            scenes = script.get("scenes", [])
-            if not scenes:
-                raise ValueError("Script JSON has no scenes.")
+        if scene_dur > 4.0:
+            half = scene_dur / 2.0
+            part_clips = []
+            for p_idx in range(2):
+                raw_p = os.path.join(tmpdir, f"s_{idx}_raw_{p_idx}.mp4")
+                cut_p = os.path.join(tmpdir, f"s_{idx}_cut_{p_idx}.mp4")
+                q = query if p_idx == 0 else fallback_queries[(idx + p_idx) % len(fallback_queries)]
+                ok = fetch_pixabay_clip(q, raw_p, used_clip_ids)
+                if not ok:
+                    for fq in fallback_queries:
+                        if fetch_pixabay_clip(fq, raw_p, used_clip_ids):
+                            ok = True
+                            break
+                if not ok:
+                    raise RuntimeError(f"Could not find sharp Pixabay clip for scene {idx + 1} part {p_idx + 1}")
+                render_broll_segment(raw_p, half, cut_p)
+                part_clips.append(cut_p)
 
-            with tempfile.TemporaryDirectory() as tmpdir:
-                full_vo = str(script.get("voiceover_full", "")).strip()
-                if full_vo:
-                    full_mp3 = os.path.join(tmpdir, f"{idea_id}_voiceover.mp3")
-                    generate_tts_safe(full_vo, full_mp3)
-                    vo_ref = send_telegram_file(full_mp3, f"Voiceover sample for {idea_id}", kind="audio")
-                    sheet.update_cell(sheet_row_num, col["Voiceover_Sample_Drive_URL"], vo_ref)
+            v_combined = os.path.join(tmpdir, f"s_{idx}_v.mp4")
+            plist = os.path.join(tmpdir, f"s_{idx}_plist.txt")
+            with open(plist, "w") as f:
+                for cp in part_clips:
+                    f.write(f"file '{cp}'\n")
+            run_ffmpeg([
+                "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", plist,
+                "-c", "copy", v_combined,
+            ])
+        else:
+            raw_p = os.path.join(tmpdir, f"s_{idx}_raw.mp4")
+            v_combined = os.path.join(tmpdir, f"s_{idx}_v.mp4")
+            ok = fetch_pixabay_clip(query, raw_p, used_clip_ids)
+            if not ok:
+                for fq in fallback_queries:
+                    if fetch_pixabay_clip(fq, raw_p, used_clip_ids):
+                        ok = True
+                        break
+            if not ok:
+                raise RuntimeError(f"Could not find sharp Pixabay clip for scene {idx + 1}")
+            render_broll_segment(raw_p, scene_dur, v_combined)
 
-                used_clip_ids = set()
-                fallback_queries = [
-                    "modern office laptop",
-                    "smartphone screen closeup",
-                    "typing keyboard dark",
-                    "tech workspace desk",
-                    "developer coding screen",
-                ]
-                scene_pairs = []
+        scene_pairs.append((v_combined, s_mp3, s_ass, scene_dur))
 
-                for idx, s in enumerate(scenes):
-                    vo_text = str(s.get("voiceover", "")).strip()
-                    if not vo_text:
-                        continue
+    if not scene_pairs:
+        raise ValueError("No valid scenes rendered.")
 
-                    s_mp3 = os.path.join(tmpdir, f"s_{idx}.mp3")
-                    s_ass = os.path.join(tmpdir, f"s_{idx}.ass")
-                    cues, audio_dur = generate_tts_safe(vo_text, s_mp3)
-                    scene_dur = audio_dur + 0.12
-                    build_ass_subtitles(cues, vo_text, audio_dur, s_ass, group_size=3)
-
-                    query = str(s.get("visual_cue", "modern office laptop")).strip()
-
-                    # Split scenes longer than 4s into 2 fast B-roll cuts for higher retention
-                    if scene_dur > 4.0:
-                        half = scene_dur / 2.0
-                        part_clips = []
-                        for p_idx in range(2):
-                            raw_p = os.path.join(tmpdir, f"s_{idx}_raw_{p_idx}.mp4")
-                            cut_p = os.path.join(tmpdir, f"s_{idx}_cut_{p_idx}.mp4")
-                            q = query if p_idx == 0 else fallback_queries[(idx + p_idx) % len(fallback_queries)]
-                            ok = fetch_pixabay_clip(q, raw_p, used_clip_ids)
-                            if not ok:
-                                for fq in fallback_queries:
-                                    if fetch_pixabay_clip(fq, raw_p, used_clip_ids):
-                                        ok = True
-                                        break
-                            if not ok:
-                                raise RuntimeError(f"Could not find sharp Pixabay clip for scene {idx + 1} part {p_idx + 1}")
-                            render_broll_segment(raw_p, half, cut_p)
-                            part_clips.append(cut_p)
-
-                        v_combined = os.path.join(tmpdir, f"s_{idx}_v.mp4")
-                        plist = os.path.join(tmpdir, f"s_{idx}_plist.txt")
-                        with open(plist, "w") as f:
-                            for cp in part_clips:
-                                f.write(f"file '{cp}'\n")
-                        subprocess.run([
-                            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", plist,
-                            "-c", "copy", v_combined,
-                        ], check=True)
-                    else:
-                        raw_p = os.path.join(tmpdir, f"s_{idx}_raw.mp4")
-                        v_combined = os.path.join(tmpdir, f"s_{idx}_v.mp4")
-                        ok = fetch_pixabay_clip(query, raw_p, used_clip_ids)
-                        if not ok:
-                            for fq in fallback_queries:
-                                if fetch_pixabay_clip(fq, raw_p, used_clip_ids):
-                                    ok = True
-                                    break
-                        if not ok:
-                            raise RuntimeError(f"Could not find sharp Pixabay clip for scene {idx + 1}")
-                        render_broll_segment(raw_p, scene_dur, v_combined)
-
-                    scene_pairs.append((v_combined, s_mp3, s_ass, scene_dur))
-
-                if not scene_pairs:
-                    raise ValueError("No valid scenes rendered.")
-
-                final_mp4 = os.path.join(tmpdir, f"{idea_id}_short.mp4")
-                concat_scenes_and_mix(scene_pairs, final_mp4, tmpdir)
-
-                short_ref = send_telegram_file(
-                    final_mp4,
-                    f"Short Rendered for {idea_id}!\nTitle: {script.get('title', idea_id)}\nScenes: {len(scene_pairs)}",
-                    kind="video",
-                )
-
-                sheet.update_cell(sheet_row_num, col["Final_Short_Drive_URL"], short_ref)
-                sheet.update_cell(sheet_row_num, col["Render_Status"], "Done")
-
-        except Exception as e:
-            sheet.update_cell(sheet_row_num, col["Render_Status"], "Failed")
-            send_telegram(f"Render error for {idea_id}: {e}")
-            raise
-
-    if not found_queued:
-        print("No rows with Script_Approval=Approved and Render_Status=Queued.")
-
-
-if __name__ == "__main__":
-    process_queued_rows()
+    concat_scenes_and_mix(scene_pairs, final_mp4, tmpdir)
